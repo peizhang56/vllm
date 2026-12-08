@@ -6,6 +6,8 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 from collections.abc import Iterable
 
 import torch
+
+from vllm.distributed.device_communicators.quick_all_reduce import qr_site
 from torch import nn
 
 from vllm.config import VllmConfig
@@ -284,7 +286,9 @@ class ErgoMoE(nn.Module):
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
         up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
+        act = self.shared_act_fn(up)
+        with qr_site("shared"):
+            shared, _ = self.shared_down_proj(act)
         return shared
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -294,7 +298,10 @@ class ErgoMoE(nn.Module):
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)
-        routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
+        with qr_site("routed"):
+            routed = self.experts(
+                hidden_states=routed_input, router_logits=router_logits
+            )
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
         return routed, shared

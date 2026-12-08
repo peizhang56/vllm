@@ -4,6 +4,8 @@
 interleaved RoPE, global layers use no position encoding."""
 
 import torch
+
+from vllm.distributed.device_communicators.quick_all_reduce import qr_site
 from torch import nn
 
 from vllm import _custom_ops as ops
@@ -102,5 +104,7 @@ class ErgoAttention(nn.Module):
             None if rope is None else positions,
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
+        attn_out = self.attn(q, k, v)
+        with qr_site("attn"):
+            output, _ = self.wo(attn_out)
         return output

@@ -9,6 +9,8 @@ projection inputs. Module names follow the checkpoint.
 from collections.abc import Iterable
 
 import torch
+
+from vllm.distributed.device_communicators.quick_all_reduce import qr_site
 from torch import nn
 
 from vllm.config import VllmConfig
@@ -162,9 +164,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 if layer_id + 1 < len(self.layers)
                 else self.norm
             )
-            residual, hidden_states = layer(
-                positions, residual, hidden_states, next_norm
-            )
+            with qr_site(layer=layer_id):
+                residual, hidden_states = layer(
+                    positions, residual, hidden_states, next_norm
+                )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

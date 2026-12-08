@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
+import os
+import threading
 from enum import Enum
 from typing import Any
 
@@ -37,6 +40,59 @@ class QuickReduceRegime(Enum):
     INT4 = 3
     INT3 = 4
     NONE = 5
+
+
+# Experiment switch (Ergo QuickReduce study): restrict QuickReduce to tagged
+# all-reduce call sites and/or decoder layers. Untagged calls (e.g. the DSpark
+# draft model) are site "other". Unset env = no restriction.
+#   VLLM_ERGO_QR_SITES="attn,shared,routed,other"   (any subset)
+#   VLLM_ERGO_QR_LAYERS="2-58,62"                   (target layer ids; untagged
+#                                                     calls are not restricted by it)
+_QR_CTX = threading.local()
+
+
+@contextlib.contextmanager
+def qr_site(site: str | None = None, layer: int | None = None):
+    """Tag the all-reduces issued inside this block with a site and/or layer."""
+    prev = (getattr(_QR_CTX, "site", None), getattr(_QR_CTX, "layer", None))
+    if site is not None:
+        _QR_CTX.site = site
+    if layer is not None:
+        _QR_CTX.layer = layer
+    try:
+        yield
+    finally:
+        _QR_CTX.site, _QR_CTX.layer = prev
+
+
+def _parse_layers(spec: str) -> set[int]:
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+_QR_SITES = os.environ.get("VLLM_ERGO_QR_SITES")
+_QR_SITES = None if not _QR_SITES else set(_QR_SITES.split(","))
+_QR_LAYERS = os.environ.get("VLLM_ERGO_QR_LAYERS")
+_QR_LAYERS = None if not _QR_LAYERS else _parse_layers(_QR_LAYERS)
+
+
+def qr_site_allowed() -> bool:
+    site = getattr(_QR_CTX, "site", None) or "other"
+    layer = getattr(_QR_CTX, "layer", None)
+    if _QR_SITES is not None and site not in _QR_SITES:
+        return False
+    if _QR_LAYERS is not None and layer is not None and site != "other":
+        return layer in _QR_LAYERS
+    return True
 
 
 KB = 1024
@@ -353,6 +409,8 @@ class QuickAllReduce:
     def should_quick_allreduce(self, inp: torch.Tensor):
         """Check if quickreduce is available."""
         if self.disabled:
+            return False
+        if (_QR_SITES is not None or _QR_LAYERS is not None) and not qr_site_allowed():
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
