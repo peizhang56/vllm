@@ -85,6 +85,35 @@ _QR_LAYERS = os.environ.get("VLLM_ERGO_QR_LAYERS")
 _QR_LAYERS = None if not _QR_LAYERS else _parse_layers(_QR_LAYERS)
 
 
+# VLLM_ERGO_QR_LEVELS="0-31:INT4,32-63:INT6": per target layer QuickReduce level
+# (FP/INT8/INT6/INT4) for tagged calls; layers not listed, and untagged calls,
+# use VLLM_ROCM_QUICK_REDUCE_QUANTIZATION.
+def _parse_levels(spec: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        layers, level = part.split(":")
+        for layer in _parse_layers(layers):
+            out[layer] = level.strip().upper()
+    return out
+
+
+_QR_LEVELS_SPEC = os.environ.get("VLLM_ERGO_QR_LEVELS")
+_QR_LEVELS = None if not _QR_LEVELS_SPEC else _parse_levels(_QR_LEVELS_SPEC)
+
+
+def qr_layer_level_name() -> str | None:
+    """The per-layer QuickReduce level for the current call, if one is set."""
+    if _QR_LEVELS is None:
+        return None
+    if (getattr(_QR_CTX, "site", None) or "other") == "other":
+        return None
+    layer = getattr(_QR_CTX, "layer", None)
+    return None if layer is None else _QR_LEVELS.get(layer)
+
+
 def qr_site_allowed() -> bool:
     site = getattr(_QR_CTX, "site", None) or "other"
     layer = getattr(_QR_CTX, "layer", None)
@@ -426,9 +455,10 @@ class QuickAllReduce:
             dtype = torch.float16
         min_size = self.qr_min_size
         if min_size is None:
-            min_size = self._QR_MIN_SIZE[(dtype, self.world_size)][
-                self.qr_quant_level.value
-            ]
+            level = self._get_qr_quant_level(inp)
+            if level == QuickReduceRegime.NONE.value:
+                return False
+            min_size = self._QR_MIN_SIZE[(dtype, self.world_size)][level]
         return inp_size <= self.qr_max_size and inp_size >= min_size
 
     def quick_all_reduce(self, inp: torch.Tensor, *, out: torch.Tensor = None):
@@ -459,6 +489,9 @@ class QuickAllReduce:
         return self.should_quick_allreduce(inp) and self._use_flydsl_int4(inp)
 
     def _get_qr_quant_level(self, inp: torch.Tensor) -> int:
+        name = qr_layer_level_name()
+        if name is not None:
+            return QuickReduceRegime[name].value
         quantization_min_size = self.qr_quantization_min_size
         if (
             quantization_min_size is not None
