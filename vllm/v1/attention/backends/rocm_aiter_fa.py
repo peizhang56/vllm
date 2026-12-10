@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
+import os
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
@@ -1772,8 +1773,26 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         unified_attention,
                     )
 
+                    decode_q = query[:num_decode_tokens]
+                    decode_q_descale = None
+                    if (
+                        os.environ.get("VLLM_ERGO_FP8_DECODE_QUERY") == "1"
+                        and self.use_fp8_extend_query
+                        and layer._q_scale.numel() == 1
+                    ):
+                        # FP8 query (as for prefill): q and KV are both FP8, so
+                        # AITER picks the gfx950 Gluon kernel, whose 128-row
+                        # block reads each sequence's KV once.
+                        decode_q, _ = ops.scaled_fp8_quant(
+                            decode_q.reshape(num_decode_tokens, -1),
+                            scale=layer._q_scale,
+                        )
+                        decode_q = decode_q.view(
+                            num_decode_tokens, self.num_heads, self.head_size
+                        )
+                        decode_q_descale = layer._q_scale.view(1)
                     unified_attention(
-                        q=query[:num_decode_tokens],
+                        q=decode_q,
                         k=key_cache,
                         v=value_cache,
                         out=output[:num_decode_tokens],
@@ -1787,7 +1806,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         window_size=self.sliding_window,
                         block_table=attn_metadata.block_table[:num_decodes],
                         softcap=self.logits_soft_cap,
-                        q_descale=None,
+                        q_descale=decode_q_descale,
                         k_descale=k_descale,
                         v_descale=v_descale,
                         sinks=self.sinks,
