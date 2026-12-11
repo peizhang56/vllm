@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from enum import IntEnum
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -503,6 +504,15 @@ def _relu2_routes_block_m(num_routes: int) -> int:
     return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
 
 
+@lru_cache(maxsize=1)
+def _relu2_mxfp8_activations() -> bool:
+    # Opt-in: MXFP8 activations (a8w4) for the block_m 64 CK-Tile kernels, as in
+    # the model's reference (qat_activation_key=kMxfp8Dynamic). Needs AITER with
+    # the CK-Tile tile_scatter_gather LDS-step fix; without it block_m 64 a8w4 is
+    # wrong. block_m 16/32 (decode, small batches) keep BF16 activations.
+    return os.environ.get("VLLM_ROCM_AITER_RELU2_MXFP8_ACT", "0") == "1"
+
+
 def rocm_aiter_relu2_mxfp4_routes(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -527,11 +537,17 @@ def rocm_aiter_relu2_mxfp4_routes(
         get_inter_dim,
         moe_sorting,
     )
+    from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
 
     num_tokens, top_k = topk_ids.shape
     _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
     block_m = _relu2_routes_block_m(num_tokens * top_k)
+    use_mxfp8 = (
+        block_m == 64
+        and hidden_states.dtype == torch.bfloat16
+        and _relu2_mxfp8_activations()
+    )
     topk_ids = topk_ids.to(torch.int32)
     ones = torch.ones(
         num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
@@ -554,8 +570,18 @@ def rocm_aiter_relu2_mxfp4_routes(
         dtype=hidden_states.dtype,
         device=hidden_states.device,
     )
+    a1, a1_scale = hidden_states, None
+    if use_mxfp8:
+        a1, a1_scale = fused_dynamic_mxfp8_quant_moe_sort(
+            hidden_states,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=num_tokens,
+            topk=top_k,
+            block_size=block_m,
+        )
     cktile_moe_stage1(
-        hidden_states,
+        a1,
         w1,
         w2,
         sorted_ids,
@@ -564,7 +590,7 @@ def rocm_aiter_relu2_mxfp4_routes(
         act,
         top_k,
         block_m,
-        None,
+        a1_scale,
         w1_scale,
         activation=ActivationType.Relu2,
         dtype=hidden_states.dtype,
@@ -579,8 +605,18 @@ def rocm_aiter_relu2_mxfp4_routes(
         block_size=block_m,
         expert_mask=expert_mask,
     )
+    a2, a2_scale = act.view(num_tokens * top_k, inter_dim), None
+    if use_mxfp8:
+        a2, a2_scale = fused_dynamic_mxfp8_quant_moe_sort(
+            a2,
+            sorted_ids=sorted_ids,
+            num_valid_ids=num_valid_ids,
+            token_num=num_tokens * top_k,
+            topk=1,
+            block_size=block_m,
+        )
     cktile_moe_stage2(
-        act.view(num_tokens * top_k, 1, inter_dim),
+        a2.view(num_tokens * top_k, 1, inter_dim),
         w1,
         w2,
         sorted_ids,
@@ -589,7 +625,7 @@ def rocm_aiter_relu2_mxfp4_routes(
         routes,
         1,
         w2_scale,
-        None,
+        a2_scale,
         block_m,
         activation=ActivationType.Relu2,
         sorted_weights=sorted_weights,
